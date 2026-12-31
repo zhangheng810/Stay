@@ -1,4 +1,5 @@
 name: Build KSU Module
+
 on:
   workflow_dispatch:
   push:
@@ -8,7 +9,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -25,10 +27,11 @@ jobs:
           echo "android.builder.sdkDownload=true" >> gradle.properties
           echo "org.gradle.jvmargs=-Xmx4096m" >> gradle.properties
           chmod +x gradlew
-          ./gradlew :app:assembleStayModuleZip --no-daemon --stacktrace
+          ./gradlew :app:assembleStayModuleZip --no-daemon --stacktrace --no-configuration-cache
 
       - name: Upload zip
         uses: actions/upload-artifact@v4
         with:
           name: stay-module
           path: app/build/outputs/module/*.zip
+          if-no-files-found: warn
