@@ -28,55 +28,32 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Python 3 + make py point to python3
+      # 1) Python：项目 compactUiReleaseGlasmioAssets 任务调用 "py" 命令
+      #    "py" 是 Windows 专属 Launcher，Linux runner 上没有，这里软链到 python3
+      - name: Provide 'py' command (Windows-only launcher, absent on Linux)
         run: |
-          set -e
           sudo apt-get update -y
           sudo apt-get install -y python3 python3-pip
           sudo ln -sf "$(command -v python3)" /usr/local/bin/py
-          command -v py && py --version
+          py --version
+          python3 --version
 
-      - name: Set up Gradle 8.14.3 (override wrapper 9.9.2)
-        run: |
-          set -e
-          curl -sSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
-          sudo unzip -q /tmp/gradle.zip -d /opt/gradle
-          echo "/opt/gradle/gradle-8.14.3/bin" >> "$GITHUB_PATH"
-          gradle -v
-
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew
-
-      - name: Point Gradle at preinstalled SDK
-        run: echo "sdk.dir=$ANDROID_HOME" > local.properties
-
-      - name: Ensure declared NDK is installed
-        run: |
-          NDK_VER=$(grep -rhoE 'ndkVersion[[:space:]]*=[[:space:]]*"[^"]+"' --include='*.gradle' --include='*.gradle.kts' . 2>/dev/null | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
-          if [ -z "$NDK_VER" ]; then
-            echo "No ndkVersion declared, skipping."
-            exit 0
-          fi
-          echo "Declared NDK: $NDK_VER"
-          if [ -d "$ANDROID_HOME/ndk/$NDK_VER" ]; then
-            echo "Already installed."
-            exit 0
-          fi
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VER" > /dev/null
-
-      - name: Prepare release keystore
+      # 2) 还原 / 生成签名文件
+      #    配了 Secrets 就和本地同一把钥匙；没配就临时生成（签名每次变）
+      - name: Restore / generate release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -e
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "Restoring keystore from secrets."
             echo "$KEYSTORE_BASE64" | base64 -d > stay-release.jks
-            STORE_PASS="$KEYSTORE_PASSWORD"
-            ALIAS="$KEY_ALIAS"
-            KEY_PASS="$KEY_PASSWORD"
+            STORE_PASS="${KEYSTORE_PASSWORD:-stay123456}"
+            ALIAS="${KEY_ALIAS:-stay}"
+            KEY_PASS="${KEY_PASSWORD:-stay123456}"
           else
             echo "::warning::KEYSTORE_BASE64 not set - generating ephemeral keystore. Signature changes every build."
             keytool -genkeypair -v -keystore stay-release.jks -alias stay \
@@ -87,41 +64,48 @@ jobs:
             ALIAS="stay"
             KEY_PASS="stay123456"
           fi
+
           cat > keystore.properties <<EOF
           storeFile=stay-release.jks
           storePassword=${STORE_PASS}
           keyAlias=${ALIAS}
           keyPassword=${KEY_PASS}
           EOF
+
+          echo "--- files ---"
           ls -l stay-release.jks keystore.properties
+          echo "--- keystore info ---"
+          keytool -list -v -keystore stay-release.jks -storepass "$STORE_PASS" -alias "$ALIAS" | head -n 12
 
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Point Gradle at preinstalled SDK
+        run: echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      # 3) 构建（用项目自带 wrapper，Gradle 9.9.2，满足 AGP ≥ 9.6.0）
       - name: Build module zip
-        run: |
-          gradle :app:assembleStayModuleZip \
-            --no-configuration-cache \
-            --no-daemon \
-            --stacktrace \
-            --offline 2>/dev/null || \
-          gradle :app:assembleStayModuleZip \
-            --no-configuration-cache \
-            --no-daemon \
-            --stacktrace
+        run: ./gradlew :app:assembleStayModuleZip --no-configuration-cache --no-daemon --stacktrace
 
+      # 4) 硬校验：防止再打出 2.4MB 的“假绿”残包
       - name: Verify module zip
         run: |
           set -e
           APK_DIR="app/build/outputs/apk/ui/release"
           echo "--- apk output dir ---"
           ls -l "$APK_DIR" || true
-          test -f "$APK_DIR/app-ui-release.apk" || { echo "::error::signed apk app-ui-release.apk not found - signing config did not take effect"; exit 1; }
+          test -f "$APK_DIR/app-ui-release.apk" \
+            || { echo "::error::signed apk app-ui-release.apk not found - signing config did not take effect"; exit 1; }
 
           ZIP=$(ls app/build/outputs/module/*.zip | head -n1)
           echo "--- module zip ---"
           ls -l "$ZIP"
           SIZE=$(stat -c%s "$ZIP")
           echo "size = $SIZE bytes"
-          unzip -l "$ZIP" | grep -q "stay.apk" || { echo "::error::stay.apk missing inside module zip"; exit 1; }
-          test "$SIZE" -gt 4500000 || { echo "::error::module zip too small ($SIZE bytes) - apk not bundled"; exit 1; }
+          unzip -l "$ZIP" | grep -q "stay.apk" \
+            || { echo "::error::stay.apk missing inside module zip"; exit 1; }
+          test "$SIZE" -gt 4500000 \
+            || { echo "::error::module zip too small ($SIZE bytes) - apk not bundled"; exit 1; }
           echo "verify OK"
 
       - name: Upload module zip
