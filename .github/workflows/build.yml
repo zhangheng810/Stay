@@ -12,7 +12,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
@@ -27,6 +27,22 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+
+      - name: Set up Python 3 + make py point to python3
+        run: |
+          set -e
+          sudo apt-get update -y
+          sudo apt-get install -y python3 python3-pip
+          sudo ln -sf "$(command -v python3)" /usr/local/bin/py
+          command -v py && py --version
+
+      - name: Set up Gradle 8.14.3 (override wrapper 9.9.2)
+        run: |
+          set -e
+          curl -sSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          sudo unzip -q /tmp/gradle.zip -d /opt/gradle
+          echo "/opt/gradle/gradle-8.14.3/bin" >> "$GITHUB_PATH"
+          gradle -v
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
@@ -80,7 +96,16 @@ jobs:
           ls -l stay-release.jks keystore.properties
 
       - name: Build module zip
-        run: ./gradlew :app:assembleStayModuleZip --no-configuration-cache --no-daemon --stacktrace
+        run: |
+          gradle :app:assembleStayModuleZip \
+            --no-configuration-cache \
+            --no-daemon \
+            --stacktrace \
+            --offline 2>/dev/null || \
+          gradle :app:assembleStayModuleZip \
+            --no-configuration-cache \
+            --no-daemon \
+            --stacktrace
 
       - name: Verify module zip
         run: |
