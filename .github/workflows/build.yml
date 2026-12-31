@@ -141,7 +141,7 @@ jobs:
           echo "verify OK"
 
       - name: Upload module zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Stay-module-zip
           path: app/build/outputs/module/*.zip
