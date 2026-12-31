@@ -28,18 +28,36 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      # 1) Python：项目 compactUiReleaseGlasmioAssets 任务调用 "py" 命令
-      #    "py" 是 Windows 专属 Launcher，Linux runner 上没有，这里软链到 python3
-      - name: Provide 'py' command (Windows-only launcher, absent on Linux)
+      # 1) Python：项目 app/build.gradle.kts:142 的 pack() 调用 "py -3 xxx.py"
+      #    "py" 与 "-3" 都是 Windows py 启动器语法，Linux 的 python3 不认 "-3"
+      #    这里造一个 shim：吞掉 -3/-2，其余参数原样转给 python3
+      - name: Provide 'py' shim (Windows launcher semantics -> python3)
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y python3 python3-pip
-          sudo ln -sf "$(command -v python3)" /usr/local/bin/py
-          py --version
+          sudo tee /usr/local/bin/py > /dev/null <<'SHIM'
+          #!/usr/bin/env bash
+          # Emulate Windows "py" launcher: drop -3/-2 selectors, forward the rest.
+          args=()
+          for a in "$@"; do
+            case "$a" in
+              -3|-2) ;;
+              *) args+=("$a") ;;
+            esac
+          done
+          exec python3 "${args[@]}"
+          SHIM
+          sudo chmod +x /usr/local/bin/py
+          hash -r
+          which py
+          py -3 -c "import sys; print('py shim ok ->', sys.version.split()[0])"
           python3 --version
 
-      # 2) 还原 / 生成签名文件
-      #    配了 Secrets 就和本地同一把钥匙；没配就临时生成（签名每次变）
+      # 2) Python 依赖（best effort，防止 compact 脚本缺模块）
+      - name: Install python deps (best effort)
+        run: |
+          python3 -m pip --version >/dev/null 2>&1 || sudo apt-get install -y python3-pip
+          python3 -m pip install --quiet --break-system-packages pillow || true
+
+      # 3) 还原 / 生成签名文件（stay-release.jks + keystore.properties）
       - name: Restore / generate release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -83,11 +101,25 @@ jobs:
       - name: Point Gradle at preinstalled SDK
         run: echo "sdk.dir=$ANDROID_HOME" > local.properties
 
-      # 3) 构建（用项目自带 wrapper，Gradle 9.9.2，满足 AGP ≥ 9.6.0）
+      - name: Ensure declared NDK is installed
+        run: |
+          NDK_VER=$(grep -rhoE 'ndkVersion[[:space:]]*=[[:space:]]*"[^"]+"' --include='*.gradle' --include='*.gradle.kts' . 2>/dev/null | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+          if [ -z "$NDK_VER" ]; then
+            echo "No ndkVersion declared, skipping."
+            exit 0
+          fi
+          echo "Declared NDK: $NDK_VER"
+          if [ -d "$ANDROID_HOME/ndk/$NDK_VER" ]; then
+            echo "Already installed."
+            exit 0
+          fi
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VER" > /dev/null
+
+      # 4) 构建（Gradle 9.9.2，满足 AGP 最低 9.6.0）
       - name: Build module zip
         run: ./gradlew :app:assembleStayModuleZip --no-configuration-cache --no-daemon --stacktrace
 
-      # 4) 硬校验：防止再打出 2.4MB 的“假绿”残包
+      # 5) 硬校验：防 2.4MB “假绿”残包
       - name: Verify module zip
         run: |
           set -e
